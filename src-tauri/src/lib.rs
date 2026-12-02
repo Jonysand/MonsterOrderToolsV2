@@ -861,8 +861,8 @@ fn get_monster_dict(
     Ok(state.monster_mgr.get_all_monsters())
 }
 
-/// 新增 / 更新字典条目并热重载匹配器；`original` 为改名前旧名（用于同步可选名单）。
-/// 返回落盘后的条目总数
+/// 新增 / 更新字典条目并热重载匹配器；`original` 为编辑前旧名（同名即普通编辑，
+/// 仅真正改名时才同步可选名单）。返回落盘后的条目总数
 #[tauri::command]
 fn save_monster_entry(
     name: String,
@@ -875,30 +875,32 @@ fn save_monster_entry(
         return Err("怪物名不能为空".into());
     }
 
-    let renamed_from = original
-        .map(|o| o.trim().to_string())
-        .filter(|o| !o.is_empty() && *o != name);
+    // 同名编辑必须保留为 Some：upsert_entry 靠它区分「编辑既有条目」与「新增」。
+    // 若把 original == name 过滤成 None，不改名的正常保存会被当成新增而撞库拒绝
+    let original = monster::MonsterDataManager::normalize_original(original);
 
     let path = MonsterDataManager::find_monster_list_path();
     // 同名/撞名校验在**任何 raw.remove/insert 之前**于权威字典上执行：
     // 前端预检查只作提示，后端才是最后一道校验
     let mut rename_sync_failed: Option<String> = None;
     let count = state.monster_mgr.edit_and_save(&path, |raw| {
-        monster::MonsterDataManager::upsert_entry(raw, &name, &config, renamed_from.as_deref())
+        monster::MonsterDataManager::upsert_entry(raw, &name, &config, original.as_deref())
     })?;
 
-    // 改名时同步可选名单中的引用（保持原顺位）。
+    // 只有真正改名（旧名 ≠ 新名）才同步可选名单中的引用（保持原顺位）。
     // 字典已落盘，名单若未同步必须**如实上报部分完成**，不能谎报"全部保存成功"
-    if let Some(old) = &renamed_from {
-        match state.roster.rename_item(old, &name) {
-            Ok(true) => crate::log_info!("[Dict] 条目改名成功，已同步可选名单"),
-            Ok(false) => {}
-            Err(e) => {
-                crate::log_error!("[Dict] 条目改名后同步可选名单失败: {}", e);
-                rename_sync_failed = Some(format!(
-                    "词库已修改为「{}」，但禁点名单未同步（{}）。请刷新名单后手动修正。",
-                    name, e
-                ));
+    if let Some(old) = &original {
+        if old != &name {
+            match state.roster.rename_item(old, &name) {
+                Ok(true) => crate::log_info!("[Dict] 条目改名成功，已同步可选名单"),
+                Ok(false) => {}
+                Err(e) => {
+                    crate::log_error!("[Dict] 条目改名后同步可选名单失败: {}", e);
+                    rename_sync_failed = Some(format!(
+                        "词库已修改为「{}」，但禁点名单未同步（{}）。请刷新名单后手动修正。",
+                        name, e
+                    ));
+                }
             }
         }
     }

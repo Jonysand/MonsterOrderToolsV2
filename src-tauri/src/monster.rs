@@ -301,6 +301,19 @@ impl MonsterDataManager {
         self.read_inner().monsters.clone()
     }
 
+    /// 归一化前端传入的「编辑前旧名」参数（`save_monster_entry` 的 `original`）。
+    ///
+    /// - `None` / 纯空白 → `None`，视为**新增**条目；
+    /// - 非空 → 去首尾空白后原样返回，**包括与目标名相同的情况**。
+    ///
+    /// 同名必须保留为 `Some`：`upsert_entry` 靠它区分「编辑既有条目」与「新增」，
+    /// 若在这里把同名过滤成 `None`，不改名的正常编辑会被当成新增而撞库拒绝。
+    pub fn normalize_original(original: Option<String>) -> Option<String> {
+        original
+            .map(|o| o.trim().to_string())
+            .filter(|o| !o.is_empty())
+    }
+
     /// 字典条目写入的**权威校验 + 落点**（在任何 `remove`/`insert` 之前判定）。
     ///
     /// 拒绝的三种情况：
@@ -308,15 +321,16 @@ impl MonsterDataManager {
     /// - 改名时旧名已不存在 → 基于已过期的界面状态操作；
     /// - 改名时目标名已存在 → 既覆盖别人的条目、又删掉旧条目。
     ///
-    /// 原名不变的正常编辑允许通过。返回 `Err` 时调用方**不得**改动 `raw`。
+    /// 原名不变的正常编辑（`original == Some(name)`）允许通过。
+    /// 返回 `Err` 时调用方**不得**改动 `raw`。
     /// 前端预检查只作提示，这里才是最后一道校验。
     pub fn upsert_entry(
         raw: &mut serde_json::Map<String, serde_json::Value>,
         name: &str,
         config: &MonsterConfig,
-        renamed_from: Option<&str>,
+        original: Option<&str>,
     ) -> Result<(), String> {
-        match renamed_from {
+        match original {
             // 改名：旧名必须在、目标名必须没被占用
             Some(old) if old != name => {
                 if !raw.contains_key(old) {
@@ -705,6 +719,62 @@ mod tests {
             icon_url: icon.to_string(),
             nicknames: nicknames.iter().map(|s| s.to_string()).collect(),
         }
+    }
+
+    /// `original` 归一化：空白视为新增，同名编辑必须保留为 Some
+    #[test]
+    fn test_normalize_original_keeps_same_name_edit() {
+        assert_eq!(MonsterDataManager::normalize_original(None), None);
+        assert_eq!(
+            MonsterDataManager::normalize_original(Some("   ".to_string())),
+            None,
+            "纯空白应视为新增"
+        );
+        // 同名编辑是「编辑」而非「新增」，不得被过滤成 None
+        assert_eq!(
+            MonsterDataManager::normalize_original(Some(" 黑龙 ".to_string())),
+            Some("黑龙".to_string())
+        );
+        println!("[PASS] test_normalize_original_keeps_same_name_edit passed");
+    }
+
+    /// 回归：编辑既有条目（原名不变）追加别称，经命令层归一化后必须保存成功。
+    /// 修复前 `original == name` 被归一化成 None，会被当成新增而撞库拒绝。
+    #[test]
+    fn test_same_name_edit_appends_alias_after_normalize() {
+        let (dir, path) = temp_dict("same_name_edit");
+        let mut mgr = MonsterDataManager::new();
+        mgr.load_from_file(Some(&path)).unwrap();
+
+        let before = mgr.get_all_monsters()["黑龙"].clone();
+        let mut aliases = before.nicknames.clone();
+        aliases.push("回归测试别称".to_string());
+
+        // 完整模拟 save_monster_entry：先归一化前端传来的 original，再落盘
+        let original = MonsterDataManager::normalize_original(Some("黑龙".to_string()));
+        mgr.edit_and_save(&path, |raw| {
+            MonsterDataManager::upsert_entry(
+                raw,
+                "黑龙",
+                &MonsterConfig {
+                    default_tempered_level: before.default_tempered_level,
+                    icon_url: before.icon_url.clone(),
+                    nicknames: aliases.clone(),
+                },
+                original.as_deref(),
+            )
+        })
+        .expect("原名不变的编辑必须放行");
+
+        let after = mgr.get_all_monsters()["黑龙"].clone();
+        assert!(
+            after.nicknames.contains(&"回归测试别称".to_string()),
+            "新增别称应落盘"
+        );
+        assert_eq!(after.nicknames.len(), before.nicknames.len() + 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("[PASS] test_same_name_edit_appends_alias_after_normalize passed");
     }
 
     /// 新增一个已存在的原名必须被拒绝，且文件字节与内存状态不变
