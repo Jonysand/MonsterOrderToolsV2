@@ -209,6 +209,8 @@ enum AudioJob {
         volume: i32,
         /// 随行气泡事件：真正出声的瞬间投递（对齐原工程 CheckinTTSPlay 回调时机）
         notice: Option<BubbleNotice>,
+        /// 本地播放变速倍率（1.0 = 原速；大肥鱼官方无语速参数，由播放端施加）
+        speed: f32,
     },
     File { path: PathBuf, volume: i32 },
     Sapi {
@@ -265,7 +267,7 @@ impl AudioQueue {
 
     /// 云端 TTS 语音入队：增益额外乘响度校准系数（与本地音效区分）
     pub fn play_tts_bytes(&self, bytes: Vec<u8>, volume: i32) -> Result<(), String> {
-        self.play_tts_bytes_with_notice(bytes, volume, None)
+        self.play_tts_bytes_with_speed(bytes, volume, None, 1.0)
     }
 
     /// 云端 TTS 语音入队，可随行气泡事件（真正出声时投递）
@@ -275,8 +277,25 @@ impl AudioQueue {
         volume: i32,
         notice: Option<BubbleNotice>,
     ) -> Result<(), String> {
+        self.play_tts_bytes_with_speed(bytes, volume, notice, 1.0)
+    }
+
+    /// 云端 TTS 语音入队，可指定本地播放变速倍率。
+    /// 大肥鱼官方接口不支持语速，倍率由 rodio 在播放端施加（变速连带轻微升调）。
+    pub fn play_tts_bytes_with_speed(
+        &self,
+        bytes: Vec<u8>,
+        volume: i32,
+        notice: Option<BubbleNotice>,
+        speed: f32,
+    ) -> Result<(), String> {
         self.tx
-            .send(AudioJob::TtsBytes { bytes, volume, notice })
+            .send(AudioJob::TtsBytes {
+                bytes,
+                volume,
+                notice,
+                speed,
+            })
             .map_err(|e| e.to_string())
     }
 
@@ -336,18 +355,23 @@ impl AudioQueue {
         match job {
             AudioJob::Bytes { bytes, volume } => {
                 if let Ok(decoder) = Decoder::new(Cursor::new(bytes.clone())) {
-                    play_decoder_sync(decoder, volume_gain(*volume));
+                    play_decoder_sync(decoder, volume_gain(*volume), 1.0);
                 }
             }
-            AudioJob::TtsBytes { bytes, volume, .. } => {
+            AudioJob::TtsBytes {
+                bytes,
+                volume,
+                speed,
+                ..
+            } => {
                 if let Ok(decoder) = Decoder::new(Cursor::new(bytes.clone())) {
-                    play_decoder_sync(decoder, tts_stream_gain(*volume));
+                    play_decoder_sync(decoder, tts_stream_gain(*volume), *speed);
                 }
             }
             AudioJob::File { path, volume } => {
                 if let Ok(file) = File::open(path) {
                     if let Ok(decoder) = Decoder::new(file) {
-                        play_decoder_sync(decoder, volume_gain(*volume));
+                        play_decoder_sync(decoder, volume_gain(*volume), 1.0);
                     }
                 }
             }
@@ -381,9 +405,10 @@ pub fn tts_stream_gain(speech_volume: i32) -> f32 {
     volume_gain(speech_volume) * MANBO_LOUDNESS_GAIN
 }
 
-/// rodio 同步播放（带 60s 播放超时保护，防止异常流卡死播放线程）
+/// rodio 同步播放（带 60s 播放超时保护，防止异常流卡死播放线程）。
+/// `speed` 为播放变速倍率：重采样实现，会连带改变音高（大肥鱼借此获得更俏皮的听感）。
 #[cfg(not(test))]
-fn play_decoder_sync<R>(decoder: Decoder<R>, gain: f32) -> bool
+fn play_decoder_sync<R>(decoder: Decoder<R>, gain: f32, speed: f32) -> bool
 where
     R: std::io::Read + std::io::Seek + Send + 'static,
 {
@@ -391,6 +416,8 @@ where
         if let Ok(sink) = Sink::try_new(&handle) {
             // 对齐原工程：起播前按配置设置音量（Manbo/本地音效同样生效）
             sink.set_volume(gain);
+            // 变速须在 append 前设置：Sink 的 speed 控件作用于后续播放
+            sink.set_speed(speed);
             sink.append(decoder);
             let deadline = Instant::now() + PLAYBACK_TIMEOUT;
             while !sink.empty() {
@@ -1465,19 +1492,26 @@ impl TTSManager {
         self.config.lock().map(|c| c.speech_volume).unwrap_or(50)
     }
 
-    /// 播放云端合成音频；`checkin_username` 非空时按签到音频留档（对齐原工程仅留档签到 TTS）
+    /// 播放云端合成音频；`checkin_username` 非空时按签到音频留档（对齐原工程仅留档签到 TTS）。
+    /// `speed` 为本地播放变速倍率（大肥鱼用；曼波由引擎侧按语速滑杆变速，传 1.0）。
     pub fn play_audio_bytes(
         &self,
         bytes: &[u8],
         checkin_username: Option<&str>,
         notice: Option<BubbleNotice>,
+        speed: f32,
     ) -> Result<(), String> {
         if let Some(name) = checkin_username {
             if save_checkin_audio(name, bytes).is_none() {
                 crate::log_warn!("[TTS] 签到音频留档失败（不影响播放）");
             }
         }
-        AudioQueue::global().play_tts_bytes_with_notice(bytes.to_vec(), self.current_volume(), notice)
+        AudioQueue::global().play_tts_bytes_with_speed(
+            bytes.to_vec(),
+            self.current_volume(),
+            notice,
+            speed,
+        )
     }
 
     /// 查找并播放本地特殊音效（zip 优先、散装目录回退）
@@ -1515,7 +1549,9 @@ impl TTSManager {
         format!("{}/", Self::normalize_lan_base_url(base))
     }
 
-    /// 语速滑杆（-10..10）→ GPT-SoVITS `speed` 因子（1.0 = 常速）。
+    /// 语速滑杆（-10..10）→ 播放速率因子（1.0 = 常速）。
+    /// 曼波把它作为引擎侧 `speed` 发给 GPT-SoVITS；大肥鱼官方无语速参数，
+    /// 作为本地播放变速倍率使用（两者共用同一档位换算）。
     /// 每档 ±5%，全档 0.5~1.5 并钳制，避免极端变速导致发音破损。
     pub fn lan_speed_factor(speech_rate: i32) -> f64 {
         (1.0 + f64::from(speech_rate) * 0.05).clamp(0.5, 1.5)
@@ -1852,7 +1888,19 @@ impl TTSManager {
                 match attempt {
                     Ok(bytes) => {
                         self.mark_engine_success(engine);
-                        return self.play_audio_bytes(&bytes, checkin_username, notice.cloned());
+                        // 大肥鱼官方接口无语速参数：复用「语音速率」滑杆，在本地播放端变速
+                        // （与曼波同一换算：-10..10 → 0.5~1.5，加快会连带轻微升调）
+                        let speed = if engine == TTSEngineType::Feiyu {
+                            Self::lan_speed_factor(cfg.speech_rate) as f32
+                        } else {
+                            1.0
+                        };
+                        return self.play_audio_bytes(
+                            &bytes,
+                            checkin_username,
+                            notice.cloned(),
+                            speed,
+                        );
                     }
                     Err(e) => {
                         crate::log_warn!(
@@ -2042,11 +2090,17 @@ impl TTSManager {
                     Ok(bytes) => {
                         self.mark_engine_success(TTSEngineType::Feiyu);
                         crate::log_info!(
-                            "[TTS] 试听走大肥鱼引擎（音色 {}，音量 {} 由本地播放端增益应用；官方接口无语速参数）",
+                            "[TTS] 试听走大肥鱼引擎（音色 {}，音量 {} 由本地播放端增益应用；语速 ×{} 由「语音速率」滑杆本地变速；官方接口无语速参数）",
                             Self::normalize_feiyu_voice(&cfg.feiyu_voice_id),
-                            volume
+                            volume,
+                            Self::lan_speed_factor(rate)
                         );
-                        return AudioQueue::global().play_tts_bytes(bytes, volume);
+                        return AudioQueue::global().play_tts_bytes_with_speed(
+                            bytes,
+                            volume,
+                            None,
+                            Self::lan_speed_factor(rate) as f32,
+                        );
                     }
                     Err(e) => {
                         self.mark_engine_degraded(TTSEngineType::Feiyu);
@@ -2448,6 +2502,7 @@ mod tests {
             bytes: vec![0u8; 8],
             volume: 50,
             notice: Some(BubbleNotice::checkin_reply(serde_json::json!({"k": 1}))),
+            speed: 1.0,
         });
         // 本地 SAPI job：同样在出声前投递
         AudioQueue::play_job(&AudioJob::Sapi {
@@ -2976,6 +3031,34 @@ mod tests {
         );
         assert_eq!(explicit.select_active_engine(), TTSEngineType::Manbo);
         println!("[PASS] test_auto_chain_respects_engine_switches passed");
+    }
+
+    /// 播放倍率随音频任务传到播放线程：大肥鱼复用「语音速率」滑杆的换算
+    /// （-10..10 → 0.5~1.5，与曼波 `speed` 因子同一口径），普通入队为原速。
+    #[test]
+    fn test_tts_audio_job_carries_playback_speed() {
+        let seen = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let q = {
+            let seen = seen.clone();
+            AudioQueue::spawn(move |job| {
+                if let AudioJob::TtsBytes { speed, .. } = job {
+                    seen.lock().unwrap().push(*speed);
+                }
+            })
+        };
+        // 与曼波引擎同一换算：语速 +2 → ×1.1
+        let expected = TTSManager::lan_speed_factor(2) as f32;
+        assert!((expected - 1.1).abs() < 1e-6);
+        q.play_tts_bytes_with_speed(vec![1u8], 50, None, expected)
+            .unwrap();
+        q.play_tts_bytes(vec![1u8], 50).unwrap();
+        // 播放线程异步消费：等待两条任务都被取出后再断言
+        let start = Instant::now();
+        while seen.lock().unwrap().len() < 2 && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![expected, 1.0]);
+        println!("[PASS] test_tts_audio_job_carries_playback_speed passed");
     }
 
     /// 大肥鱼 Key 同步与熔断：缺 Key 时该引擎退出链路（不算故障），

@@ -1681,8 +1681,11 @@ export const MainWindow: React.FC = () => {
                       <option value="stella">女声 Stella（默认）</option>
                       <option value="tide">男声 Tide</option>
                     </select>
+
+                    {/* 官方接口没有语速/风格参数（文档明确不支持）：复用已有「语音速率」滑杆，
+                        由本地播放端变速（加快连带轻微升调，听感更激昂俏皮） */}
                     <p className="mt-1 text-[10px] text-neutral-500 leading-relaxed">
-                      大肥鱼按字符计费，官方接口不支持语速/音调：速率与音调滑杆仅对曼波/本地语音生效。
+                      大肥鱼按字符计费；官方接口不支持语速与风格提示词，下方「语音速率」滑杆会以本地变速作用于大肥鱼（加快连带轻微升调，更显激昂俏皮）；「语音音调」仅对本地语音生效。
                     </p>
                   </div>
                 )}

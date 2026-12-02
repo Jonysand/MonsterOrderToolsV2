@@ -163,7 +163,7 @@
                                  ├─► 曼波引擎（局域网 GPT-SoVITS：GET /control 探测 → POST / UTF-8 JSON → WAV，
                                  │   speed=1+rate×5%；部署包见 MamboTTS-Engine/README-部署说明.md）
                                  ├─► 大肥鱼（DeepSeek 云端 TTS：POST /v1/tools/tts → WAV；Key 与打卡 AI 共用，
-                                 │   音色 stella/tide，官方接口无语速/音调参数；按字符计费）
+                                 │   音色 stella/tide，官方接口无语速/风格参数；复用「语音速率」滑杆在本地播放端变速升调；按字符计费）
                                  └─► Windows SAPI（中文音色 + SSML rate/volume/pitch）
                                    ▼
               AudioQueue（单播放线程 + mpsc，全部音频串行，防叠音）
