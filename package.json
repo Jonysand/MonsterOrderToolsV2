@@ -1,7 +1,7 @@
 {
   "name": "mhdanmutoolsv2",
   "private": true,
-  "version": "0.1.25",
+  "version": "0.1.26",
   "type": "module",
   "scripts": {
     "dev": "npm run gen:icons && vite",
