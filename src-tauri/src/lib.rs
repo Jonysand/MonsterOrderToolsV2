@@ -3386,7 +3386,7 @@ pub fn run() {
             }
 
             // 播报泵：每 100ms（对齐原工程 TIMER_INTERVAL=100）各出队一条优先/普通任务并结算超时连击；
-            // 并发合成上限 MAX_CONCURRENT_TTS=2（对齐原工程 activeRequestCount_ 闸门）
+            // 并发合成上限 MAX_CONCURRENT_TTS=1（单 GPU 引擎串行推理，避免长句并发积压；原工程为 2）
             let state = app.state::<AppState>().inner().clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(tokio::time::Duration::from_millis(100));

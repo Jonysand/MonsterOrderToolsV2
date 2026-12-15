@@ -928,8 +928,11 @@ pub struct SpeakTask {
 /// 单队列容量上限（防止异常刷屏导致内存膨胀）
 pub const MAX_SPEAK_QUEUE: usize = 200;
 
-/// 并发合成上限（对齐原工程 `MAX_CONCURRENT_TTS = 2`）
-pub const MAX_CONCURRENT_TTS: usize = 2;
+/// 并发合成上限：单 GPU 局域网引擎是串行推理，原工程 `MAX_CONCURRENT_TTS = 2`
+/// 会让两条长句同时压在引擎上互相拖慢（2026-12-15 生产日志：1500 步长句约 12~58s，
+/// 2 并发后引擎忙到 `/control` 也排队超时，连续误熔断 91 次），故降为 1。
+/// 播放端本身串行，不影响听感（有意差异：原工程为 2）。
+pub const MAX_CONCURRENT_TTS: usize = 1;
 
 /// 单引擎熔断器（曼波/大肥鱼各一份）。
 ///
@@ -1029,9 +1032,10 @@ impl Default for TTSManager {
 
 impl TTSManager {
     /// 单跳合成请求超时。
-    /// 局域网 GPT-SoVITS FP32 实测短句 0.6s / 中句 1.2s / 长句 2.0s（1080 Ti），
-    /// 10s 足够覆盖偶发慢合成；就绪探测在 [`Self::LAN_PROBE_TIMEOUT`] 内单独收紧到 2s。
-    pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+    /// 局域网 GPT-SoVITS 短句 0.6~2s，但 1500 步长句在 1080 Ti 上实测 12~58s
+    /// （2026-12-15 生产日志：25~120 it/s）；10s 会把长句误判失败并在引擎侧积压，
+    /// 因此放宽到 60s 覆盖最坏耗时。就绪探测见 [`Self::LAN_PROBE_TIMEOUT`]。
+    pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
     /// 云端引擎（曼波/大肥鱼）退避首档：瞬断后 5s 就重试，避免长时间卡在本地语音
     pub const ENGINE_BACKOFF_BASE_SECS: u64 = 5;
     /// 退避上限：持续故障时最多 30s 探活一次；网络恢复后下一次播报即回到云端引擎
@@ -1452,9 +1456,10 @@ impl TTSManager {
         }
     }
 
-    /// 就绪探测超时：引擎冷启动约 20s~1 分钟，未就绪必须快速失败交给熔断退避，
-    /// 不能拖住正常播报（合成跳另有 [`Self::REQUEST_TIMEOUT`] 兜底）。
-    pub const LAN_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+    /// 就绪探测超时：引擎冷启动约 20s~1 分钟，未就绪需快速失败交给熔断退避；
+    /// 但引擎忙于长句推理时 `/control` 也会排队，2s 会把“忙”误判成“挂了”
+    /// （2026-12-15 连续误熔断 91 次），放宽到 5s。合成跳另有 [`Self::REQUEST_TIMEOUT`] 兜底。
+    pub const LAN_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// 规范化引擎基础地址：去首尾空白与结尾 `/`（拼接探测/合成路径用）
     pub fn normalize_lan_base_url(base: &str) -> String {
@@ -1598,8 +1603,10 @@ impl TTSManager {
         let bytes = resp.bytes().await.map_err(|e| {
             let detail = Self::describe_http_error(&e);
             crate::log_warn!(
-                "[TTS] 曼波引擎音频读取失败：POST {}（用时 {:.2}s）：{}",
+                "[TTS] 曼波引擎音频读取失败：POST {}（{} 字，speed={:.2}，用时 {:.2}s）：{}",
                 synth_url,
+                text_chars,
+                speed,
                 synth_started.elapsed().as_secs_f64(),
                 detail
             );
@@ -2334,14 +2341,12 @@ mod tests {
         mgr.requeue_speak(batch[1].clone());
         assert_eq!(mgr.dequeue_one_each(2).len(), 1);
 
-        // 并发闸门上限为 MAX_CONCURRENT_TTS
-        assert_eq!(MAX_CONCURRENT_TTS, 2);
-        assert!(mgr.try_acquire_slot());
+        // 并发闸门上限为 MAX_CONCURRENT_TTS（单 GPU 引擎串行，限制为 1）
+        assert_eq!(MAX_CONCURRENT_TTS, 1);
         assert!(mgr.try_acquire_slot());
         assert!(!mgr.try_acquire_slot(), "超出并发上限应拒绝");
         mgr.release_slot();
         assert!(mgr.try_acquire_slot());
-        mgr.release_slot();
         mgr.release_slot();
         assert_eq!(mgr.inflight_count(), 0);
         println!("[PASS] test_speak_queue_capacity_logs_and_requeue passed");
@@ -3355,20 +3360,45 @@ mod tests {
             logs
         );
 
+        // ⑥ 响应体读取中途断开（Content-Length 声明 100 实际仅 5 字节）：
+        //    音频读取失败日志带字数与 speed，便于判断是否长句超时/截断
+        let (base, server) = spawn_mock_http(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort",
+        ]);
+        rt.block_on(async {
+            let client = reqwest::Client::new();
+            let err = TTSManager::synthesize_lan(&client, &base, "测试文本", 1)
+                .await
+                .expect_err("响应体不完整应报音频读取失败");
+            assert!(err.contains("音频读取失败"), "实际错误: {err}");
+        });
+        server.join().expect("mock 服务器线程失败");
+        let logs = log_messages_containing("曼波引擎音频读取失败");
+        assert!(
+            logs.iter().any(|m| {
+                m.contains("4 字") && m.contains("speed=1.05") && m.contains("POST http://")
+            }),
+            "音频读取失败日志应含字数与 speed: {:?}",
+            logs
+        );
+
         println!("[PASS] test_lan_failure_logs_stage_and_endpoint passed");
     }
 
-    /// 合成跳超时必须覆盖长句合成（1080 Ti FP32 实测长句约 2s，留足余量）；
-    /// 就绪探测必须快速失败（引擎冷启动约 20s~1 分钟，不能拖住播报）。
+    /// 合成跳超时必须覆盖长句合成：2026-12-15 生产日志实测 1500 步长句
+    /// 在 1080 Ti 上要 12~58s，10s 会误判超时并在引擎侧积压；
+    /// 就绪探测放宽到 5s，避免引擎忙时 /control 排队把“忙”误判为“挂了”。
     #[test]
     fn test_lan_engine_timeout_budget() {
         assert!(
-            TTSManager::REQUEST_TIMEOUT >= Duration::from_secs(10),
-            "合成跳超时不得低于 10s"
+            TTSManager::REQUEST_TIMEOUT >= Duration::from_secs(45),
+            "合成跳超时不得低于 45s（需覆盖长句最坏约 58s）"
         );
         assert!(
-            TTSManager::LAN_PROBE_TIMEOUT <= Duration::from_secs(2),
-            "就绪探测必须快速失败"
+            TTSManager::LAN_PROBE_TIMEOUT >= Duration::from_secs(2)
+                && TTSManager::LAN_PROBE_TIMEOUT <= Duration::from_secs(5),
+            "就绪探测应在 2~5s：过短会误判忙碌，过长会拖住失败回退"
         );
         assert!(
             TTSManager::LAN_PROBE_TIMEOUT < TTSManager::REQUEST_TIMEOUT,

@@ -266,6 +266,7 @@ INSERT INTO retroactive_cards (..., weekly_first_claimed) → table ... has no c
 ### B3 音频播放串行化（防叠音）✅
 - **原实现**：`AudioPlayer` 单实例串行播放；`MAX_CONCURRENT_TTS=2`（API 并发请求）、播放串行。
 - **实施**：`tts.rs` 新增 `AudioQueue`（单播放线程 + mpsc），全部播放入口（`play_audio_bytes / play_special_sound / SAPI`）统一入队；rodio 播放带 60s 超时保护（`PLAYBACK_TIMEOUT`），SAPI 带 30s 超时强杀（`SAPI_PLAYBACK_TIMEOUT`）。
+- **并发合成上限**（2026-12-15 调整）：`MAX_CONCURRENT_TTS` 由 2 降为 **1**（有意差异）。单 GPU 局域网引擎串行推理，2 并发会让长句互相拖慢（生产日志 1500 步约 12~58s）并积压到 `/control` 探测超时；同时 `REQUEST_TIMEOUT` 10s→60s、`LAN_PROBE_TIMEOUT` 2s→5s。
 - **验收**：`test_audio_queue_serializes_jobs`（注入 mock 播放器，断言并发峰值恒为 1、3 条任务全部串行完成）；`test_speak_queue_priority_and_fifo`（播报队列优先/FIFO/容量上限）。
 - **Lite**：不支持。
 
