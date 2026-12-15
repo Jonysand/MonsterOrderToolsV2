@@ -363,11 +363,19 @@ impl AudioQueue {
                 volume,
                 speed,
                 ..
-            } => {
-                if let Ok(decoder) = Decoder::new(Cursor::new(bytes.clone())) {
+            } => match Decoder::new(Cursor::new(bytes.clone())) {
+                Ok(decoder) => {
                     play_decoder_sync(decoder, tts_stream_gain(*volume), *speed);
                 }
-            }
+                // 此前解码失败静默无日志：合成成功却无声（响应半包/非完整 WAV）时无从排查
+                Err(e) => {
+                    crate::log_warn!(
+                        "[TTS] 合成音频解码失败（{} 字节）：{}",
+                        bytes.len(),
+                        e
+                    );
+                }
+            },
             AudioJob::File { path, volume } => {
                 if let Ok(file) = File::open(path) {
                     if let Ok(decoder) = Decoder::new(file) {
@@ -635,75 +643,6 @@ fn run_say_macos(text: &str, params: &SapiParams) -> bool {
         }
         Err(_) => false,
     }
-}
-
-// ---------------------------------------------------------------------------
-// 音频留档与清理（B7，对齐 TTSCacheManager：TempAudio/YYYYMMDD + 启动清理）
-// ---------------------------------------------------------------------------
-
-/// 留档根目录：`{数据目录}/TempAudio`
-pub fn cache_base_dir() -> PathBuf {
-    crate::paths::config_dir().join("TempAudio")
-}
-
-/// 从播报文本提取留档前缀（对齐原工程 `GetContentPrefix`）：
-/// 含「 说：」时取 `用户名_正文前5字`，否则取全文前 5 字
-pub fn content_prefix(text: &str) -> String {
-    const MARKER: &str = " 说：";
-    if let Some(pos) = text.find(MARKER) {
-        let username = &text[..pos];
-        let after = &text[pos + MARKER.len()..];
-        let first5: String = after.chars().take(5).collect();
-        format!("{}_{}", username, first5)
-    } else {
-        text.chars().take(5).collect()
-    }
-}
-
-/// 将播放成功的签到/补签音频留档（对齐原工程 `TTSCacheManager::SaveCheckinAudio`）。
-/// 原工程仅对签到 AI 回复音频留档，一般弹幕 TTS 播完即丢（v24 决策）。
-/// 扩展名按内容探测：曼波引擎返回 WAV（RIFF 头）存 `.wav`，其余存 `.mp3`。
-pub fn save_checkin_audio(username: &str, bytes: &[u8]) -> Option<PathBuf> {
-    let safe_name: String = username
-        .chars()
-        .map(|c| if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
-        .collect();
-    let dir = cache_base_dir().join(chrono::Local::now().format("%Y%m%d").to_string());
-    std::fs::create_dir_all(&dir).ok()?;
-    let ts = chrono::Local::now().timestamp_millis();
-    let ext = if bytes.starts_with(b"RIFF") { "wav" } else { "mp3" };
-    let path = dir.join(format!("打卡_{}_{}.{}", safe_name, ts, ext));
-    std::fs::write(&path, bytes).ok()?;
-    Some(path)
-}
-
-/// 清理超过保留天数的留档目录（按目录创建时间判定），返回清理数量
-pub fn cleanup_old_cache(days_to_keep: i32) -> usize {
-    let days = if days_to_keep > 0 { days_to_keep as u64 } else { 7 };
-    let base = cache_base_dir();
-    let Ok(entries) = std::fs::read_dir(&base) else {
-        return 0;
-    };
-    let cutoff = std::time::SystemTime::now()
-        .checked_sub(Duration::from_secs(days * 24 * 60 * 60))
-        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let created = std::fs::metadata(&path)
-            .and_then(|m| m.created().or_else(|_| m.modified()))
-            .ok();
-        if let Some(t) = created {
-            if t < cutoff && std::fs::remove_dir_all(&path).is_ok() {
-                removed += 1;
-            }
-        }
-    }
-    removed
 }
 
 // ---------------------------------------------------------------------------
@@ -979,10 +918,6 @@ impl GiftComboTracker {
 pub struct SpeakTask {
     pub text: String,
     pub user_id: String,
-    /// 是否为签到/补签播报（决定是否留档为 `打卡_{用户名}_{ts}.mp3`）
-    pub is_checkin: bool,
-    /// 签到用户名（仅 is_checkin 时有效）
-    pub checkin_username: String,
     /// 是否来自高优先队列（回滚入队时还原到原队列）
     pub priority: bool,
     /// 随行气泡事件：随任务走完队列与合成，由音频线程在真正出声时投递；
@@ -1134,20 +1069,16 @@ impl TTSManager {
         self.enqueue_task(SpeakTask {
             text: text.to_string(),
             user_id: user_id.to_string(),
-            is_checkin: false,
-            checkin_username: String::new(),
             priority,
             bubble: None,
         }, priority)
     }
 
-    /// 入队签到/补签播报（音频将按 `打卡_{用户名}_{ts}.mp3` 留档）
-    pub fn enqueue_checkin_speak(&self, text: &str, user_id: &str, username: &str) -> bool {
+    /// 入队签到/补签播报（固定走高优先队列，与礼物/SC/上舰同级）
+    pub fn enqueue_checkin_speak(&self, text: &str, user_id: &str) -> bool {
         self.enqueue_task(SpeakTask {
             text: text.to_string(),
             user_id: user_id.to_string(),
-            is_checkin: true,
-            checkin_username: username.to_string(),
             priority: true,
             bubble: None,
         }, true)
@@ -1160,14 +1091,11 @@ impl TTSManager {
         &self,
         text: &str,
         user_id: &str,
-        username: &str,
         notice: BubbleNotice,
     ) -> bool {
         self.enqueue_task(SpeakTask {
             text: text.to_string(),
             user_id: user_id.to_string(),
-            is_checkin: true,
-            checkin_username: username.to_string(),
             priority: true,
             bubble: Some(notice),
         }, true)
@@ -1492,20 +1420,14 @@ impl TTSManager {
         self.config.lock().map(|c| c.speech_volume).unwrap_or(50)
     }
 
-    /// 播放云端合成音频；`checkin_username` 非空时按签到音频留档（对齐原工程仅留档签到 TTS）。
+    /// 播放云端合成音频（音频字节只走内存播放队列，不落盘）。
     /// `speed` 为本地播放变速倍率（大肥鱼用；曼波由引擎侧按语速滑杆变速，传 1.0）。
     pub fn play_audio_bytes(
         &self,
         bytes: &[u8],
-        checkin_username: Option<&str>,
         notice: Option<BubbleNotice>,
         speed: f32,
     ) -> Result<(), String> {
-        if let Some(name) = checkin_username {
-            if save_checkin_audio(name, bytes).is_none() {
-                crate::log_warn!("[TTS] 签到音频留档失败（不影响播放）");
-            }
-        }
         AudioQueue::global().play_tts_bytes_with_speed(
             bytes.to_vec(),
             self.current_volume(),
@@ -1569,7 +1491,9 @@ impl TTSManager {
     }
 
     /// 局域网曼波引擎合成：先探测就绪（2s 快速失败），再 POST 合成返回 WAV 字节。
-    /// 任何失败都由调用方统一降级下一引擎并计入熔断退避。
+    /// 任何失败都由调用方统一降级下一引擎并计入熔断退避；
+    /// 各失败阶段在此补结构化 warn 日志（地址/阶段/耗时/参数/响应摘要），便于定位局域网引擎问题
+    /// （不记录播报文本原文，仅记字数）。
     async fn synthesize_lan(
         client: &reqwest::Client,
         base_url: &str,
@@ -1578,53 +1502,125 @@ impl TTSManager {
     ) -> Result<Vec<u8>, String> {
         let base = Self::normalize_lan_base_url(base_url);
         if base.is_empty() {
+            crate::log_warn!("[TTS] 曼波引擎合成失败：未配置局域网引擎地址");
             return Err("未配置局域网引擎地址".into());
         }
 
         // 1. 就绪探测：连接失败/非 200 视为引擎未就绪（停机或冷启动中）
+        let control_url = Self::build_lan_control_url(&base);
+        let probe_started = Instant::now();
         let control = client
-            .get(Self::build_lan_control_url(&base))
+            .get(&control_url)
             .timeout(Self::LAN_PROBE_TIMEOUT)
             .send()
             .await
-            .map_err(|e| format!("引擎未就绪（{}）", Self::describe_http_error(&e)))?;
-        if !control.status().is_success() {
-            return Err(format!("引擎未就绪（HTTP {}）", control.status()));
+            .map_err(|e| {
+                let detail = Self::describe_http_error(&e);
+                crate::log_warn!(
+                    "[TTS] 曼波引擎探测失败：GET {}（用时 {:.2}s）：{}",
+                    control_url,
+                    probe_started.elapsed().as_secs_f64(),
+                    detail
+                );
+                format!("引擎未就绪（{}）", detail)
+            })?;
+        let control_status = control.status();
+        if !control_status.is_success() {
+            let body = control.text().await.unwrap_or_default();
+            let summary = Self::truncate_notice(body.trim(), 200);
+            crate::log_warn!(
+                "[TTS] 曼波引擎未就绪：GET {} 返回 HTTP {}（用时 {:.2}s，响应：{}）",
+                control_url,
+                control_status,
+                probe_started.elapsed().as_secs_f64(),
+                if summary.is_empty() { "<空>" } else { summary.as_str() }
+            );
+            return Err(format!("引擎未就绪（HTTP {}）", control_status));
         }
 
         // 2. 合成：POST UTF-8 JSON（最小契约，无 refer 字段），响应为 audio/wav 二进制流
         //    （Transfer-Encoding: chunked 由 reqwest 透明解包；响应体即完整 WAV 字节流，
         //    无「先返回 URL 再取文件」二跳）
+        let synth_url = Self::build_lan_synthesis_url(&base);
+        let text_chars = text.chars().count();
+        let speed = Self::lan_speed_factor(speech_rate);
+        let synth_started = Instant::now();
         let resp = client
-            .post(Self::build_lan_synthesis_url(&base))
+            .post(&synth_url)
             .json(&Self::build_lan_payload(text, speech_rate))
             .timeout(Self::REQUEST_TIMEOUT)
             .send()
             .await
-            .map_err(|e| Self::describe_http_error(&e))?;
+            .map_err(|e| {
+                let detail = Self::describe_http_error(&e);
+                crate::log_warn!(
+                    "[TTS] 曼波引擎合成请求失败：POST {}（{} 字，speed={:.2}，用时 {:.2}s）：{}",
+                    synth_url,
+                    text_chars,
+                    speed,
+                    synth_started.elapsed().as_secs_f64(),
+                    detail
+                );
+                detail
+            })?;
         let status = resp.status();
         if !status.is_success() {
             // 带上响应体前段：引擎侧报错（路径不存在/模型异常）一眼可辨
             let body = resp.text().await.unwrap_or_default();
-            return Err(format!(
-                "HTTP {}: {}",
+            let summary: String = body.chars().take(200).collect();
+            crate::log_warn!(
+                "[TTS] 曼波引擎合成失败：POST {} 返回 HTTP {}（{} 字，speed={:.2}，用时 {:.2}s，响应：{}）",
+                synth_url,
                 status,
-                body.chars().take(200).collect::<String>()
-            ));
+                text_chars,
+                speed,
+                synth_started.elapsed().as_secs_f64(),
+                Self::truncate_notice(body.trim(), 200)
+            );
+            return Err(format!("HTTP {}: {}", status, summary));
         }
         // Content-Type 校验（实测契约为 audio/wav）：引擎误返回 JSON/HTML 时给出明确错误；
         // 宽松放行 audio/* 变体（audio/x-wav 等），头缺失时交由下方 RIFF 头校验兜底
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok());
-        Self::validate_audio_content_type(content_type)?;
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("音频读取失败（{}）", Self::describe_http_error(&e)))?;
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        if let Err(e) = Self::validate_audio_content_type(content_type.as_deref()) {
+            crate::log_warn!(
+                "[TTS] 曼波引擎响应类型异常：POST {} Content-Type={}（用时 {:.2}s）",
+                synth_url,
+                content_type.as_deref().unwrap_or("<缺失>"),
+                synth_started.elapsed().as_secs_f64()
+            );
+            return Err(e);
+        }
+        let bytes = resp.bytes().await.map_err(|e| {
+            let detail = Self::describe_http_error(&e);
+            crate::log_warn!(
+                "[TTS] 曼波引擎音频读取失败：POST {}（用时 {:.2}s）：{}",
+                synth_url,
+                synth_started.elapsed().as_secs_f64(),
+                detail
+            );
+            format!("音频读取失败（{}）", detail)
+        })?;
         // RIFF 头校验：拦截"头声明合规但内容异常"的响应（200 + 空 HTML 片段等）
         if bytes.len() < 12 || &bytes[..4] != b"RIFF" {
+            let head: String = bytes
+                .iter()
+                .take(8)
+                .map(|b| format!("{:02X}", b))
+                .collect::<Vec<_>>()
+                .join(" ");
+            crate::log_warn!(
+                "[TTS] 曼波引擎响应体异常：POST {} 返回 {} 字节，头={}（期望 RIFF WAV；Content-Type={}，用时 {:.2}s）",
+                synth_url,
+                bytes.len(),
+                if head.is_empty() { "<空>" } else { head.as_str() },
+                content_type.as_deref().unwrap_or("<缺失>"),
+                synth_started.elapsed().as_secs_f64()
+            );
             return Err("返回内容不是 WAV 音频（缺少 RIFF 头）".into());
         }
         Ok(bytes.to_vec())
@@ -1666,7 +1662,7 @@ impl TTSManager {
     }
 
     /// 构建大肥鱼请求体（官方契约字段）：
-    /// - `text` 必填；`format` 固定 `wav`，便于 rodio 解码与签到音频按 RIFF 头留档；
+    /// - `text` 必填；`format` 固定 `wav`，便于 rodio 解码；
     /// - `voice_id` 仅 stella/tide；`filter_markdown` 用官方默认 true（播报文本无 Markdown）；
     /// - 官方**无语速/音调参数**，语速滑杆与音调对该引擎不生效（仅本地音量增益有效）。
     pub fn build_feiyu_payload(text: &str, voice_id: &str) -> serde_json::Value {
@@ -1773,17 +1769,12 @@ impl TTSManager {
         parts.join("：")
     }
 
-    /// 播报队列任务入口：按任务类型决定是否留档签到音频。
+    /// 播报队列任务入口。
     /// 随行气泡交由本函数托管：真正出声时由音频线程投递；本次必不出声
     /// （语音开关关闭/空文本）时在此立即回退投递，合成入队失败则由调用方兜底。
     /// 注意：本地特殊音效不在本入口拦截（对齐原工程仅在弹幕文本路径 `HandleSpeekDm` 匹配）。
     pub async fn speak_task(&self, task: &SpeakTask) -> Result<(), String> {
-        let checkin = if task.is_checkin && !task.checkin_username.is_empty() {
-            Some(task.checkin_username.as_str())
-        } else {
-            None
-        };
-        self.speak_text_inner(&task.text, checkin, task.bubble.as_ref())
+        self.speak_text_inner(&task.text, task.bubble.as_ref())
             .await
     }
 
@@ -1794,7 +1785,6 @@ impl TTSManager {
     async fn speak_text_inner(
         &self,
         text: &str,
-        checkin_username: Option<&str>,
         notice: Option<&BubbleNotice>,
     ) -> Result<(), String> {
         let trimmed = text.trim();
@@ -1838,7 +1828,8 @@ impl TTSManager {
                         } else {
                             "未配置引擎地址"
                         };
-                        self.notify_engine_fallback(
+                        // 提示与日志共用同一节流窗口：持续故障时最多每 5 分钟一条，避免刷屏
+                        let notified = self.notify_engine_fallback(
                             engine,
                             format!(
                                 "{}引擎暂不可用（{}），本次播报已降级下一引擎",
@@ -1847,6 +1838,13 @@ impl TTSManager {
                             ),
                             false,
                         );
+                        if notified {
+                            crate::log_warn!(
+                                "[TTS] {} 引擎暂不可用（{}），本次播报跳过，等待退避到期后自动重试",
+                                Self::engine_label(engine),
+                                reason
+                            );
+                        }
                     }
                     continue;
                 }
@@ -1895,12 +1893,14 @@ impl TTSManager {
                         } else {
                             1.0
                         };
-                        return self.play_audio_bytes(
-                            &bytes,
-                            checkin_username,
-                            notice.cloned(),
-                            speed,
-                        );
+                        return self.play_audio_bytes(&bytes, notice.cloned(), speed).map_err(|e| {
+                            crate::log_warn!(
+                                "[TTS] {} 引擎合成成功但播放入队失败：{}",
+                                Self::engine_label(engine),
+                                e
+                            );
+                            e
+                        });
                     }
                     Err(e) => {
                         crate::log_warn!(
@@ -1964,7 +1964,9 @@ impl TTSManager {
 
     /// 投递引擎降级提示：`force=true`（试听等显式动作）绕过节流；
     /// 播报链路按引擎节流，避免持续故障时刷屏。
-    fn notify_engine_fallback(&self, engine: TTSEngineType, message: String, force: bool) {
+    /// 返回本次是否实际投递（`false` = 被同一引擎的提示节流吞掉），
+    /// 便于调用方同步决定是否补写“跳过”日志，避免日志随每条弹幕刷屏。
+    fn notify_engine_fallback(&self, engine: TTSEngineType, message: String, force: bool) -> bool {
         if !force {
             let mut last = self
                 .engine_notice_at
@@ -1975,11 +1977,12 @@ impl TTSManager {
                 .get(engine.provider_name())
                 .is_some_and(|t| now.duration_since(*t) < Self::ENGINE_NOTICE_INTERVAL)
             {
-                return;
+                return false;
             }
             last.insert(engine.provider_name(), now);
         }
         fire_engine_notice(&EngineNotice { engine, message });
+        true
     }
 
     /// 试听指定参数的测试句（设置面板「试听」按钮）。
@@ -2047,7 +2050,14 @@ impl TTSManager {
                             "[TTS] 试听走曼波引擎（音量 {} 由本地播放端增益应用）",
                             volume
                         );
-                        return AudioQueue::global().play_tts_bytes(bytes, volume);
+                        let queued = AudioQueue::global().play_tts_bytes(bytes, volume);
+                        if let Err(e) = &queued {
+                            crate::log_warn!(
+                                "[TTS] 试听曼波引擎合成成功但播放入队失败：{}",
+                                e
+                            );
+                        }
+                        return queued;
                     }
                     Err(e) => {
                         self.mark_engine_degraded(TTSEngineType::Manbo);
@@ -2312,12 +2322,12 @@ mod tests {
     fn test_speak_queue_capacity_logs_and_requeue() {
         let mgr = TTSManager::new(TTSConfig::default());
         assert!(mgr.enqueue_speak("普通一条", "u1", false));
-        assert!(mgr.enqueue_checkin_speak("打卡回复", "u2", "舰长A"));
+        assert!(mgr.enqueue_checkin_speak("打卡回复", "u2"));
 
         // 各队列每周期各推进一条
         let batch = mgr.dequeue_one_each(2);
         assert_eq!(batch.len(), 2);
-        assert!(batch[0].priority && batch[0].is_checkin && batch[0].checkin_username == "舰长A");
+        assert!(batch[0].priority);
         assert!(!batch[1].priority);
 
         // 名额不足时回滚入队不丢播报
@@ -2389,8 +2399,6 @@ mod tests {
         let task = SpeakTask {
             text: "测试播报".into(),
             user_id: "u1".into(),
-            is_checkin: false,
-            checkin_username: String::new(),
             priority: false,
             bubble: None,
         };
@@ -2454,10 +2462,10 @@ mod tests {
             "reply": "回复文本",
             "is_ai": true,
         }));
-        assert!(mgr.enqueue_checkin_speak_with_notice("打卡回复", "u1", "舰长A", notice));
+        assert!(mgr.enqueue_checkin_speak_with_notice("打卡回复", "u1", notice));
 
         let task = mgr.dequeue_speak().expect("随行气泡任务应入队");
-        assert!(task.is_checkin && task.priority);
+        assert!(task.priority);
         let bubble = task.bubble.as_ref().expect("随行气泡必须随任务保留");
         assert_eq!(bubble.event, "checkin-reply");
         assert_eq!(bubble.payload["user_name"], "舰长A");
@@ -2468,7 +2476,7 @@ mod tests {
         assert!(mgr.dequeue_speak().unwrap().bubble.is_some());
 
         // 普通签到播报（无气泡）：补签等旧路径行为不变
-        assert!(mgr.enqueue_checkin_speak("补签回复", "u2", "舰长B"));
+        assert!(mgr.enqueue_checkin_speak("补签回复", "u2"));
         assert!(mgr.dequeue_speak().unwrap().bubble.is_none());
 
         // 队满：入队失败返回 false，由业务层回退立即广播气泡
@@ -2479,7 +2487,6 @@ mod tests {
         assert!(!mgr.enqueue_checkin_speak_with_notice(
             "溢出",
             "u",
-            "舰长",
             BubbleNotice::checkin_reply(serde_json::json!({})),
         ));
         println!("[PASS] test_checkin_speak_with_notice_attaches_bubble passed");
@@ -2542,7 +2549,6 @@ mod tests {
         assert!(mgr.enqueue_checkin_speak_with_notice(
             "打卡回复",
             "u1",
-            "舰长A",
             BubbleNotice::checkin_reply(serde_json::json!({"reply": "打卡回复"})),
         ));
         let task = mgr.dequeue_speak().expect("任务应入队");
@@ -2948,7 +2954,7 @@ mod tests {
         let payload = TTSManager::build_feiyu_payload("你好", "tide");
         assert_eq!(payload["text"], "你好");
         assert_eq!(payload["voice_id"], "tide");
-        assert_eq!(payload["format"], "wav", "固定 WAV 便于 rodio 解码与签到留档");
+        assert_eq!(payload["format"], "wav", "固定 WAV 便于 rodio 解码");
         // 官方接口无语速/音调参数：请求体不得出现（避免依赖未定义字段）
         assert!(payload.get("speed").is_none(), "payload: {}", payload);
 
@@ -3193,6 +3199,165 @@ mod tests {
         println!("[PASS] test_update_config_resets_manbo_health_on_engine_or_lan_change passed");
     }
 
+    /// 本地一次性 mock HTTP：按顺序为每个连接回一个完整响应（响应自带 Connection: close）
+    fn spawn_mock_http(responses: Vec<&'static str>) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定测试端口失败");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for resp in responses {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = std::io::Read::read(&mut stream, &mut buf);
+                    let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                    let _ = std::io::Write::flush(&mut stream);
+                    // 立即关闭可能先于客户端读响应触发 RST（Windows 实测），保持片刻再关
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{}", port), handle)
+    }
+
+    fn log_messages_containing(needle: &str) -> Vec<String> {
+        crate::logging::recent_entries(500, None)
+            .into_iter()
+            .map(|e| e.message)
+            .filter(|m| m.contains(needle))
+            .collect()
+    }
+
+    /// 曼波引擎各失败阶段的日志：地址/阶段/耗时/参数/响应摘要必须可辨，
+    /// 便于一眼判断是未就绪、地址错误、超时还是响应异常（不记录播报文本原文）。
+    #[test]
+    fn test_lan_failure_logs_stage_and_endpoint() {
+        let _logs = crate::logging::exclusive_recent_for_test();
+        let rt = tokio::runtime::Runtime::new().expect("创建 tokio 运行时失败");
+
+        // ① 探测返回 HTTP 503：日志带 GET /control、状态码与响应摘要
+        let (base, server) = spawn_mock_http(vec![
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+        ]);
+        rt.block_on(async {
+            let client = reqwest::Client::new();
+            let err = TTSManager::synthesize_lan(&client, &base, "测试文本", 0)
+                .await
+                .expect_err("503 应视为引擎未就绪");
+            assert!(
+                err.contains("引擎未就绪（HTTP 503"),
+                "实际错误: {err}"
+            );
+        });
+        server.join().expect("mock 服务器线程失败");
+        let logs = log_messages_containing("曼波引擎未就绪");
+        assert!(
+            logs.iter()
+                .any(|m| m.contains("/control") && m.contains("HTTP 503") && m.contains("busy")),
+            "探测 503 日志应含地址/状态/响应摘要: {:?}",
+            logs
+        );
+
+        // ② 合成返回 HTTP 500：日志带 POST /、字数、speed、状态码与响应摘要
+        let (base, server) = spawn_mock_http(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom",
+        ]);
+        rt.block_on(async {
+            let client = reqwest::Client::new();
+            let err = TTSManager::synthesize_lan(&client, &base, "测试文本", 2)
+                .await
+                .expect_err("500 应为合成失败");
+            assert!(
+                err.contains("HTTP 500") && err.contains("boom"),
+                "实际错误: {err}"
+            );
+        });
+        server.join().expect("mock 服务器线程失败");
+        let logs = log_messages_containing("曼波引擎合成失败");
+        assert!(
+            logs.iter().any(|m| {
+                m.contains("POST http://")
+                    && m.contains("4 字")
+                    && m.contains("speed=1.10")
+                    && m.contains("HTTP 500")
+                    && m.contains("boom")
+            }),
+            "合成 500 日志应含地址/参数字数/状态/响应: {:?}",
+            logs
+        );
+
+        // ③ Content-Type 非音频（引擎误回 JSON）：日志指明实际类型
+        let (base, server) = spawn_mock_http(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        ]);
+        rt.block_on(async {
+            let client = reqwest::Client::new();
+            let err = TTSManager::synthesize_lan(&client, &base, "测试", 0)
+                .await
+                .expect_err("非音频响应应拒绝");
+            assert!(err.contains("Content-Type: application/json"), "实际错误: {err}");
+        });
+        server.join().expect("mock 服务器线程失败");
+        let logs = log_messages_containing("曼波引擎响应类型异常");
+        assert!(
+            logs.iter()
+                .any(|m| m.contains("application/json") && m.contains("POST http://")),
+            "Content-Type 异常日志应含实际类型与地址: {:?}",
+            logs
+        );
+
+        // ④ 200 + audio/wav 但响应体不是 WAV：日志带字节数/头部/Content-Type
+        let (base, server) = spawn_mock_http(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        ]);
+        rt.block_on(async {
+            let client = reqwest::Client::new();
+            let err = TTSManager::synthesize_lan(&client, &base, "测试", 0)
+                .await
+                .expect_err("非 RIFF 响应应拒绝");
+            assert!(err.contains("缺少 RIFF 头"), "实际错误: {err}");
+        });
+        server.join().expect("mock 服务器线程失败");
+        let logs = log_messages_containing("曼波引擎响应体异常");
+        assert!(
+            logs.iter()
+                .any(|m| m.contains("5 字节") && m.contains("68 65 6C 6C 6F") && m.contains("audio/wav")),
+            "响应体异常日志应含字节数/头/Content-Type: {:?}",
+            logs
+        );
+
+        // ⑤ 探测连接失败（端口无监听）：日志指明探测阶段、地址与耗时
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定测试端口失败");
+            let p = l.local_addr().unwrap().port();
+            drop(l);
+            p
+        };
+        rt.block_on(async {
+            let client = reqwest::Client::new();
+            let err = TTSManager::synthesize_lan(
+                &client,
+                &format!("http://127.0.0.1:{}", dead_port),
+                "测试",
+                0,
+            )
+            .await
+            .expect_err("连接拒绝应为探测失败");
+            assert!(err.starts_with("引擎未就绪（"), "实际错误: {err}");
+        });
+        let logs = log_messages_containing("曼波引擎探测失败");
+        assert!(
+            logs.iter().any(|m| {
+                m.contains(&format!("127.0.0.1:{}/control", dead_port)) && m.contains("用时")
+            }),
+            "探测失败日志应含地址与耗时: {:?}",
+            logs
+        );
+
+        println!("[PASS] test_lan_failure_logs_stage_and_endpoint passed");
+    }
+
     /// 合成跳超时必须覆盖长句合成（1080 Ti FP32 实测长句约 2s，留足余量）；
     /// 就绪探测必须快速失败（引擎冷启动约 20s~1 分钟，不能拖住播报）。
     #[test]
@@ -3259,36 +3424,6 @@ mod tests {
         assert!(mgr.is_engine_available(TTSEngineType::Manbo));
 
         println!("[PASS] test_manbo_backoff_and_success_recovery passed");
-    }
-
-    #[test]
-    fn test_content_prefix_and_cache_cleanup() {
-        // 与「 说：」标记对齐
-        assert_eq!(content_prefix("水友A 说：你好世界一二三"), "水友A_你好世界一");
-        assert_eq!(content_prefix("短文本"), "短文本");
-
-        // 签到音频留档写入（命名对齐原工程 SaveCheckinAudio：打卡_{用户名}_{时间戳}.mp3）与超期清理
-        let saved = save_checkin_audio("水友A", b"fake-mp3-bytes");
-        assert!(saved.is_some(), "签到音频应成功留档");
-        let path = saved.unwrap();
-        assert!(path.exists());
-        assert_eq!(std::fs::read(&path).unwrap(), b"fake-mp3-bytes");
-        assert!(
-            path.file_name().unwrap().to_string_lossy().starts_with("打卡_水友A_"),
-            "留档文件名应为 打卡_{{用户名}}_{{时间戳}}.mp3，实际: {:?}",
-            path.file_name()
-        );
-
-        // 保留天数内的今日目录不得被清理
-        let today_dir = path.parent().unwrap().to_path_buf();
-        let _ = cleanup_old_cache(7);
-        assert!(today_dir.exists(), "今日留档目录不应被清理");
-
-        // 清理测试产物（文件 + 空目录），避免污染仓库数据目录
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir(&today_dir);
-        let _ = std::fs::remove_dir(cache_base_dir());
-        println!("[PASS] test_content_prefix_and_cache_cleanup passed");
     }
 
     #[test]

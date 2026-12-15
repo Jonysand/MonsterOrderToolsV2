@@ -1360,7 +1360,6 @@ fn deliver_checkin_reply(
             t.enqueue_checkin_speak_with_notice(
                 reply,
                 user_id,
-                user_name,
                 tts::BubbleNotice::checkin_reply(payload.clone()),
             )
         });
@@ -1894,12 +1893,9 @@ pub fn handle_incoming_danmu(
                 record_business_history(&outcome.reply);
                 record_business_history_probe(&outcome.reply);
                 if cfg.enable_voice {
-                    // 补签播报同样按签到音频留档（对齐原工程 isCheckinTTS 守卫）
-                    state.tts_mgr.enqueue_checkin_speak(
-                        &outcome.reply,
-                        &danmu.user_id,
-                        &danmu.user_name,
-                    );
+                    state
+                        .tts_mgr
+                        .enqueue_checkin_speak(&outcome.reply, &danmu.user_id);
                 }
             }
             return bilibili::DanmuProcessResult {
@@ -3325,16 +3321,6 @@ pub fn run() {
                 }
             }
 
-            // TTS 音频留档：启动时清理超过保留天数的 TempAudio/YYYYMMDD 目录（B7）。
-            // Lite 停用 TTS，不得清理与完整版共用数据目录中的音频留档。
-            if !IS_LITE {
-                let days = app.state::<AppState>().config.lock().map(|c| c.tts_cache_days_to_keep).unwrap_or(7);
-                let removed = tts::cleanup_old_cache(days);
-                if removed > 0 {
-                    crate::log_info!("[TTS] 已清理 {} 个过期音频留档目录（保留 {} 天）", removed, days);
-                }
-            }
-
             // D2：恢复记忆的悬浮窗位置（原工程 TopPos）并注册 Alt+, 锁定热键
             {
                 let (px, py) = app
@@ -4024,8 +4010,8 @@ mod tests {
         let task = state.tts_mgr.dequeue_speak().expect("打卡回复应入队播报");
         assert_eq!(task.text, "大副舰长连续第1天打卡！累计1天");
         assert_eq!(task.user_id, "guard_captain_1");
-        // 签到播报须标记 is_checkin，播放成功后按“打卡_{用户名}_{ts}.mp3”留档
-        assert!(task.is_checkin && task.checkin_username == "大副舰长");
+        // 签到播报走高优先队列（优先/礼物/SC/打卡同级）
+        assert!(task.priority);
 
         // 同一天再次打卡 → 今日已打卡文案（C5，对齐原工程 repeatedAnswer）
         let dm2 = bilibili::DanmuData {
@@ -4043,7 +4029,7 @@ mod tests {
         let _ = handle_incoming_danmu(None, &state, dm2);
         let task2 = state.tts_mgr.dequeue_speak().expect("重复打卡应有回复");
         assert_eq!(task2.text, "大副舰长今日已打卡，连续1天，累计1天");
-        assert!(task2.is_checkin, "重复打卡播报同样应留档");
+        assert!(task2.priority, "重复打卡播报同样走高优先队列");
 
         // 验证排队列表中无此项
         let q = state.queue_mgr.lock().unwrap();
@@ -4090,8 +4076,8 @@ mod tests {
         let task = state.tts_mgr.dequeue_speak().expect("补签回复应入队播报");
         assert!(task.text.starts_with("补签猎人，已成功补签"), "{}", task.text);
         assert!(task.text.contains("剩余补签卡1张"), "{}", task.text);
-        // 补签播报同样应留档
-        assert!(task.is_checkin && task.checkin_username == "补签猎人");
+        // 补签播报走高优先队列
+        assert!(task.priority);
 
         // 验证昨天日期已被补签
         let records = state
@@ -4441,8 +4427,8 @@ mod tests {
                 .dequeue_speak()
                 .unwrap_or_else(|| panic!("第 {} 条补签应产生补签播报", i + 1));
             assert!(
-                task.is_checkin,
-                "第 {} 条补签的播报必须是签到类（而非普通朗读）", i + 1
+                task.priority,
+                "第 {} 条补签的播报必须走高优先队列（而非普通朗读）", i + 1
             );
         }
 
@@ -4485,12 +4471,12 @@ mod tests {
             let _ = handle_incoming_danmu(None, &state, mk(id));
             assert!(state.tts_mgr.dequeue_speak().is_some(), "前两条打卡应有回复");
         }
-        // 第 3 条被学习器判重 → 打卡分支不执行，落到普通弹幕路径（非签到类播报或无声）
+        // 第 3 条被学习器判重 → 打卡分支不执行，落到普通弹幕路径（普通朗读或无声）
         let _ = handle_incoming_danmu(None, &state, mk("spam_3"));
         if let Some(task) = state.tts_mgr.dequeue_speak() {
             assert!(
-                !task.is_checkin,
-                "被防刷屏拦下的打卡不得再产生签到类播报"
+                !task.priority,
+                "被防刷屏拦下的打卡不得再进入高优先播报队列"
             );
         }
         println!("[PASS] test_checkin_duplicate_guard_still_applies passed");
@@ -5134,7 +5120,7 @@ mod tests {
         );
         let first = state.tts_mgr.dequeue_speak().expect("首次失败的兜底文案应入队");
         assert_eq!(first.text, "重试舰长连续第1天打卡！累计1天");
-        assert!(first.is_checkin);
+        assert!(first.priority);
 
         // ② 当日再次打卡：必须再次尝试 AI 回复（重试调度日志为证），回复异步产生
         let dm2 = bilibili::DanmuData {
@@ -5152,7 +5138,7 @@ mod tests {
 
         // ③ 重试再次失败：兜底重复打卡文案（回复不静默消失），标记保留供下一次继续重试
         let retried = wait_for_task(&state.tts_mgr, "重试舰长今日已打卡，连续1天，累计1天");
-        assert!(retried.is_checkin);
+        assert!(retried.priority);
         assert!(
             state.pending_checkin_ai_retry("e2e_retry_cap", today).is_some(),
             "重试失败后标记必须保留，下一次打卡继续重试"
@@ -5250,7 +5236,7 @@ mod tests {
 
         let task = state.tts_mgr.dequeue_speak().expect("播报任务应入队");
         assert_eq!(task.text, "恭喜气泡舰长打卡！");
-        assert!(task.is_checkin && task.checkin_username == "气泡舰长");
+        assert!(task.priority);
         let bubble = task.bubble.expect("气泡必须随任务走");
         assert_eq!(bubble.event, "checkin-reply");
         assert_eq!(bubble.payload["user_id"], "u_bubble_on");
@@ -6079,7 +6065,7 @@ mod tests {
         let cards = state.test_checkin().get_cards("medal_user");
         assert_eq!(cards.card_count, 0, "粉丝牌用户应可补签并扣卡");
         let retro_task = state.tts_mgr.dequeue_speak().expect("粉丝牌补签应入队播报");
-        assert!(retro_task.is_checkin && retro_task.checkin_username == "粉丝牌水友");
+        assert!(retro_task.priority);
 
         // 查询词表命中（"我的补签卡"），仅气泡不朗读
         let dm_query = bilibili::DanmuData {

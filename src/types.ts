@@ -97,7 +97,6 @@ export interface AppConfig {
   /** 大肥鱼（DeepSeek TTS）音色：stella（女声，默认）/ tide（男声）。
    *  Key 与 AI 对话共用 credentials.dat，前端不持有 */
   deepseek_tts_voice: string;
-  tts_cache_days_to_keep: number;
 
   only_medal_order: boolean;
   only_speek_wearing_medal: boolean;

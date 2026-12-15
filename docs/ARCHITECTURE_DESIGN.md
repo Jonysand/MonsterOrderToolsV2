@@ -137,11 +137,7 @@
 * `MonsterOrderWilds_configs/dict/user.dict.utf8`：用户自定义词典（主播黑话，支持「词语 [词频] [词性]」，词频缺省 10）；
 * 首次运行缺失时由 `ensure_seeded()` 从资源根复制到可写数据目录；启动时若关键资源仍缺失，输出日志并广播 `resource-missing` 事件。
 
-### 4. TTS 音频留档
-* 目录：`config_dir()/TempAudio/YYYYMMDD/`（文件名 `{用户名_正文前5字}_{毫秒}.mp3`）；
-* 启动时按 `tts_cache_days_to_keep` 清理过期日期目录（对齐原工程 `TTSCacheManager`）。
-
-### 5. 打卡事件与关键词学习状态
+### 4. 打卡事件与关键词学习状态
 * `user_profiles` 承载打卡与学习两类数据：打卡列 `last_checkin_date / continuous_days / cumulative_days`；学习列 `last_danmu_timestamp / keywords_json / danmu_history_json`（JSON 格式与原工程逐字一致，旧库可直接反序列化）；
 * 打卡链路**只写打卡列**（不覆写 `last_danmu_timestamp`），学习链路**只写学习列**，避免互相污染；
 * 打卡日期口径为弹幕服务器时间（`bilibili::server_date(ts)` = `localtime(serverTimestamp)`），时间戳缺失回退本机今天。

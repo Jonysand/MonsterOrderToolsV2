@@ -44,7 +44,6 @@ pub struct AppConfig {
     /// API Key 与 AI 对话共用 credentials.dat，不落 JSON 配置。
     /// 不写字段级 default：缺键时取 `AppConfig::default()` 的 stella（字段级 default 会给空串）
     pub deepseek_tts_voice: String,
-    pub tts_cache_days_to_keep: i32,
 
     // 3. 弹幕与播报过滤配置
     pub only_medal_order: bool,
@@ -90,7 +89,6 @@ impl Default for AppConfig {
             speech_pitch: 0,
             lan_engine_base_url: String::new(),
             deepseek_tts_voice: "stella".into(),
-            tts_cache_days_to_keep: 7,
 
             only_medal_order: true,
             only_speek_wearing_medal: false,
@@ -248,7 +246,6 @@ impl AppConfig {
 
         set_str!("DEFAULT_MARQUEE_TEXT", default_marquee_text);
         set_str!("TTS_ENGINE", tts_engine);
-        set_int!("TTS_CACHE_DAYS_TO_KEEP", tts_cache_days_to_keep);
         set_bool!("ENABLE_CAPTAIN_CHECKIN_AI", enable_captain_checkin_ai);
         set_str!("CHECKIN_TRIGGER_WORDS", checkin_trigger_words);
 
@@ -666,7 +663,6 @@ mod tests {
             "MANBO_VOICE": "曼波",
             "CHECKIN_TRIGGER_WORDS": "打卡,签到",
             "DEFAULT_MARQUEE_TEXT": "发送'点怪 xxx'进行点怪",
-            "TTS_CACHE_DAYS_TO_KEEP": 7,
             "TopPos": { "X": 913.0, "Y": 105.0 }
         }"#;
         fs::write(&path, legacy).unwrap();

@@ -1581,7 +1581,7 @@ export const MainWindow: React.FC = () => {
                 </div>
 
                 {/* 引擎与当前实际引擎 */}
-                <div className="grid grid-cols-2 md:grid-cols-3 gap-3 pt-3 border-t border-neutral-800">
+                <div className="grid grid-cols-2 gap-3 pt-3 border-t border-neutral-800">
                   <div>
                     <label className="block text-[11px] text-neutral-400 mb-1">播报引擎</label>
                     <select
@@ -1599,21 +1599,6 @@ export const MainWindow: React.FC = () => {
                     <span className="text-[11px] font-bold text-cyan-300 bg-cyan-950/40 border border-cyan-500/30 rounded-lg px-3 py-1.5">
                       当前引擎: {ENGINE_LABELS[currentEngine] || "未知"}
                     </span>
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-neutral-400 mb-1">缓存保留天数</label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={365}
-                      value={config.tts_cache_days_to_keep}
-                      onChange={(e) =>
-                        applyConfigPatch({
-                          tts_cache_days_to_keep: Math.min(365, Math.max(1, Number(e.target.value))),
-                        })
-                      }
-                      className="w-full bg-neutral-950 border border-neutral-800 rounded-lg px-3 py-1.5 text-xs text-neutral-200 disabled:opacity-40"
-                    />
                   </div>
                 </div>
 

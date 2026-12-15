@@ -301,7 +301,12 @@ INSERT INTO retroactive_cards (..., weekly_first_claimed) → table ... has no c
 - **原实现**：`SpecialManboTTSProvider`（`/apis/mbAIsc`，无 key/无 Authorization）+ 3 次失败 / 30s 熔断 + 失败后回落通用链。
 - **移除验收**：`test_special_engine_circuit_breaker` 删除。
 
-### B7 TTS 音频留档与清理 ✅
+### B7 TTS 音频留档与清理 🗑️ 已于 2026-12-15 整体移除
+> **移除说明（2026-12-15）**：确认 TempAudio 仅做签到音频留档、不参与任何播放路径（音频字节只在内存播放队列中解码播放）后，
+> 已完全清理：`tts.rs` 的 `cache_base_dir` / `content_prefix` / `save_checkin_audio` / `cleanup_old_cache`、
+> `SpeakTask.is_checkin` / `checkin_username`、配置项 `tts_cache_days_to_keep`（后端字段 + 注册表 + 前端输入框）与启动清理调用全部删除。
+> 签到/补签播报仍保留高优先队列语义，只是不再落盘音频文件；已有 `TempAudio` 目录不再被程序读写，可由主播自行删除。
+>
 > ⚠️ **本条的「原实现修正」结论已于 2026-09-19 全量审计中更正，见 [AUDIT_FIX_REPORT.md](AUDIT_FIX_REPORT.md) 第四节「更正 2」。**
 > 原工程 `TTSCacheManager` 的 `SaveCachedAudio` / `SaveCachedAudioWithPrefix` 为**死代码（零调用方）**，
 > 唯一留档入口是受 `isCheckinTTS` 守卫的 `SaveCheckinAudio`（文件名 `打卡_{username}_{tick}.mp3`），
@@ -447,7 +452,7 @@ INSERT INTO retroactive_cards (..., weekly_first_claimed) → table ... has no c
   `lan_engine_refer_path`（引擎机侧 `models\refer.wav` 绝对路径），均为普通配置项随 configs.json 持久化。
 - **语速/音量/音高**：语音音量终案 **`0~100` 直通**（100 = SAPI 满档 / rodio 满量增益；SAPI 侧经 `sapi_volume_from` 对数曲线反补偿，与 Manbo 任意档位响度对齐。历史沿革：原工程为 0~200 滑块 + SAPI `Volume 减半`，V2 曾短暂改回 0~200 两倍刻度随 0.1.10 发布，后收口为 0~100 并对旧值减半迁移）；音高、语速 ±10。
 - **MiMo 角色/风格**：`mimo_voice`（默认/中文/英文）、`mimo_style`（默认 + 5 种）下拉，与原工程 `MimoVoiceComboBox / MimoStyleComboBox` 选项逐项一致。
-- **缓存天数 / 过滤开关 / 总开关**：`tts_cache_days_to_keep`（1~365 钳制）、`enable_voice` 总开关、`only_speek_wearing_medal`、`only_speek_paid_gift`、`only_speek_guard_level`（所有人/舰长/提督/总督）、舰长打卡 AI 开关与触发词。
+- **过滤开关 / 总开关**：`enable_voice` 总开关、`only_speek_wearing_medal`、`only_speek_paid_gift`、`only_speek_guard_level`（所有人/舰长/提督/总督）、舰长打卡 AI 开关与触发词（`tts_cache_days_to_keep` 已随 B7 TempAudio 留档整体移除）。
 - **验收**：`test_auto_engine_cascade_and_current_engine_name`（Auto 级联 + 引擎名映射）、`test_parse_tts_engine_aliases`。
 
 ### D2 点怪设置与窗口控制 ✅
@@ -544,7 +549,7 @@ INSERT INTO retroactive_cards (..., weekly_first_claimed) → table ... has no c
 
 ### E6 孤儿字段清单 ✅
 - 核查脚本 `scripts/check_orphan_fields.py`：AppConfig 29 个字段全部接线，**无孤儿字段**。
-- 计划点名项逐一确认：`opacity` / `penetrating_mode_opacity` → 悬浮窗背景 alpha；`top_pos_x/y` → 启动恢复 + 防抖落盘 + 退出落盘；`tts_cache_days_to_keep` → 启动音频留档清理；`enable_captain_checkin_ai` → 打卡模块总开关；`only_speek_paid_gift` → 礼物播报过滤。
+- 计划点名项逐一确认：`opacity` / `penetrating_mode_opacity` → 悬浮窗背景 alpha；`top_pos_x/y` → 启动恢复 + 防抖落盘 + 退出落盘；`tts_cache_days_to_keep` → 已于 2026-12-15 随 TempAudio 留档一并移除；`enable_captain_checkin_ai` → 打卡模块总开关；`only_speek_paid_gift` → 礼物播报过滤。
 
 **批次 E 涉及文件**：`src-tauri/src/lib.rs`、`src-tauri/src/config.rs`、`src-tauri/build.rs`（BOM）、`src-tauri/src/checkin_ai.rs`（BOM）、`src/components/VirtualList.tsx`、`src/components/MarqueeText.tsx`、`src/views/OverlayWindow.tsx`（BOM）、`public/voices`（删除）、`.gitignore`、`package.json`、`scripts/check_encoding.py`（新增）、`scripts/check_orphan_fields.py`（新增）、`docs/LITE_COVERAGE_MATRIX.md`（新增）、`docs/DEVELOPMENT_GUIDE.md`。
 
