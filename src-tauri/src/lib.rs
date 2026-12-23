@@ -3411,7 +3411,10 @@ pub fn run() {
                         }
                     }
 
-                    // 各队列每周期各推进一条（普通播报不会被优先队列饿死）
+                    // 暂停取文本而非丢弃已合成的音频，保持优先级、FIFO 和起播气泡时机。
+                    if !tts::AudioQueue::global().can_prefetch() {
+                        continue;
+                    }
                     let free = crate::tts::MAX_CONCURRENT_TTS.saturating_sub(state.tts_mgr.inflight_count());
                     for task in state.tts_mgr.dequeue_one_each(free.min(2)) {
                         if !state.tts_mgr.try_acquire_slot() {

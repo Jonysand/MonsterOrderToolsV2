@@ -232,10 +232,45 @@ pub struct SapiParams {
 pub const PLAYBACK_TIMEOUT: Duration = Duration::from_secs(60);
 pub const SAPI_PLAYBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
+// 硬上限覆盖试听、音效和普通播报。预合成提前暂停，给正在合成的长句留出空间。
+const MAX_AUDIO_JOBS: usize = 16;
+const MAX_AUDIO_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PENDING_BYTES: usize = 2 * MAX_AUDIO_BYTES;
+const MAX_MANBO_CHARS: usize = 200;
+
+#[derive(Default)]
+struct PendingAudio {
+    jobs: usize,
+    bytes: usize,
+    duration: Duration,
+}
+
+impl AudioJob {
+    fn cost(&self) -> (usize, Duration) {
+        match self {
+            Self::TtsBytes { bytes, speed, .. } => {
+                // 标准 PCM WAV 的 fmt 块记录每秒字节数。其他布局按曼波 32 kHz 单声道估算。
+                let rate = if bytes.get(8..16) == Some(b"WAVEfmt ") && bytes.len() >= 32 {
+                    u32::from_le_bytes(bytes[28..32].try_into().unwrap())
+                } else {
+                    0
+                };
+                let rate = if rate > 0 { rate } else { 64_000 };
+                let seconds = bytes.len() as f64 / f64::from(rate) / f64::from(speed.max(0.5));
+                (bytes.len(), Duration::from_secs_f64(seconds))
+            }
+            Self::Bytes { bytes, .. } => (bytes.len(), Duration::ZERO),
+            Self::Sapi { text, .. } => (text.len(), Duration::ZERO),
+            Self::File { .. } => (0, Duration::ZERO),
+        }
+    }
+}
+
 /// 全局串行音频播放队列：单播放线程消费 mpsc，所有播放入口统一入队。
 /// 原工程 `AudioPlayer` 单实例串行播放，此处以队列 + 单线程等价实现。
 pub struct AudioQueue {
-    tx: mpsc::Sender<AudioJob>,
+    tx: mpsc::SyncSender<AudioJob>,
+    pending: Arc<Mutex<PendingAudio>>,
 }
 
 impl AudioQueue {
@@ -250,19 +285,49 @@ impl AudioQueue {
     where
         F: Fn(&AudioJob) + Send + 'static,
     {
-        let (tx, rx) = mpsc::channel::<AudioJob>();
+        let (tx, rx) = mpsc::sync_channel::<AudioJob>(MAX_AUDIO_JOBS);
+        let pending = Arc::new(Mutex::new(PendingAudio::default()));
+        let backlog = Arc::clone(&pending);
         std::thread::spawn(move || {
             while let Ok(job) = rx.recv() {
+                // 起播即扣除，单独留出当前正在播放的一条。播放、气泡回调均在锁外执行。
+                let (bytes, duration) = job.cost();
+                {
+                    let mut queued = backlog.lock().unwrap();
+                    queued.jobs -= 1;
+                    queued.bytes -= bytes;
+                    queued.duration -= duration;
+                }
                 player(&job);
             }
         });
-        AudioQueue { tx }
+        AudioQueue { tx, pending }
+    }
+
+    pub fn can_prefetch(&self) -> bool {
+        let queued = self.pending.lock().unwrap();
+        queued.jobs < 4 && queued.duration < Duration::from_secs(8) && queued.bytes < MAX_AUDIO_BYTES
+    }
+
+    fn enqueue(&self, job: AudioJob) -> Result<(), String> {
+        let (bytes, duration) = job.cost();
+        let mut queued = self.pending.lock().unwrap();
+        if bytes > MAX_AUDIO_BYTES || queued.bytes + bytes > MAX_PENDING_BYTES {
+            return Err("待播音频超过内存上限".into());
+        }
+        // try_send 不阻塞异步任务。只对成功发送的任务记账，消费者拿到锁后才能扣除。
+        self.tx.try_send(job).map_err(|err| match err {
+            mpsc::TrySendError::Full(_) => "音频播放队列已满",
+            mpsc::TrySendError::Disconnected(_) => "音频播放线程已退出",
+        })?;
+        queued.jobs += 1;
+        queued.bytes += bytes;
+        queued.duration += duration;
+        Ok(())
     }
 
     pub fn play_bytes(&self, bytes: Vec<u8>, volume: i32) -> Result<(), String> {
-        self.tx
-            .send(AudioJob::Bytes { bytes, volume })
-            .map_err(|e| e.to_string())
+        self.enqueue(AudioJob::Bytes { bytes, volume })
     }
 
     /// 云端 TTS 语音入队：增益额外乘响度校准系数（与本地音效区分）
@@ -289,20 +354,11 @@ impl AudioQueue {
         notice: Option<BubbleNotice>,
         speed: f32,
     ) -> Result<(), String> {
-        self.tx
-            .send(AudioJob::TtsBytes {
-                bytes,
-                volume,
-                notice,
-                speed,
-            })
-            .map_err(|e| e.to_string())
+        self.enqueue(AudioJob::TtsBytes { bytes, volume, notice, speed })
     }
 
     pub fn play_file(&self, path: PathBuf, volume: i32) -> Result<(), String> {
-        self.tx
-            .send(AudioJob::File { path, volume })
-            .map_err(|e| e.to_string())
+        self.enqueue(AudioJob::File { path, volume })
     }
 
     pub fn speak_sapi(&self, text: String, params: SapiParams) -> Result<(), String> {
@@ -316,9 +372,7 @@ impl AudioQueue {
         params: SapiParams,
         notice: Option<BubbleNotice>,
     ) -> Result<(), String> {
-        self.tx
-            .send(AudioJob::Sapi { text, params, notice })
-            .map_err(|e| e.to_string())
+        self.enqueue(AudioJob::Sapi { text, params, notice })
     }
 
     /// 真实播放实现（阻塞当前播放线程直至结束或超时）
@@ -1495,7 +1549,19 @@ impl TTSManager {
         })
     }
 
-    /// 局域网曼波引擎合成：先探测就绪（2s 快速失败），再 POST 合成返回 WAV 字节。
+    // 分块响应也要边读边限量，避免收完超长音频后才在队列入口拦截。
+    async fn read_audio(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| Self::describe_http_error(&e))? {
+            if chunk.len() > MAX_AUDIO_BYTES - bytes.len() {
+                return Err("单次音频超过 8 MiB".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
+    /// 局域网曼波引擎合成：先探测就绪，再 POST 合成返回 WAV 字节。
     /// 任何失败都由调用方统一降级下一引擎并计入熔断退避；
     /// 各失败阶段在此补结构化 warn 日志（地址/阶段/耗时/参数/响应摘要），便于定位局域网引擎问题
     /// （不记录播报文本原文，仅记字数）。
@@ -1600,8 +1666,7 @@ impl TTSManager {
             );
             return Err(e);
         }
-        let bytes = resp.bytes().await.map_err(|e| {
-            let detail = Self::describe_http_error(&e);
+        let bytes = Self::read_audio(resp).await.map_err(|detail| {
             crate::log_warn!(
                 "[TTS] 曼波引擎音频读取失败：POST {}（{} 字，speed={:.2}，用时 {:.2}s）：{}",
                 synth_url,
@@ -1630,7 +1695,7 @@ impl TTSManager {
             );
             return Err("返回内容不是 WAV 音频（缺少 RIFF 头）".into());
         }
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 
     /// 校验合成响应的 Content-Type（曼波实测契约为 `audio/wav`，GPT-SoVITS api.py 固定
@@ -1716,23 +1781,22 @@ impl TTSManager {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok());
         Self::validate_audio_content_type(content_type)?;
-        let bytes = resp
-            .bytes()
+        let bytes = Self::read_audio(resp)
             .await
-            .map_err(|e| format!("音频读取失败（{}）", Self::describe_http_error(&e)))?;
+            .map_err(|e| format!("音频读取失败（{}）", e))?;
         // RIFF 头校验：官方文档明确「合成中途失败会返回截断响应」，必须按失败处理；
         // 同时拦截 Content-Type 合规但内容是 JSON/HTML 的异常响应
         if bytes.len() < 12 || &bytes[..4] != b"RIFF" {
             return Err("返回内容不是 WAV 音频（缺少 RIFF 头）".into());
         }
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 
     /// 进程级共享 HTTP 客户端（对齐原工程 `Network.cpp` 的 `GetSharedSession` 共享
     /// WinHTTP 会话：会话级连接缓存使后续请求复用已建立的 TCP/TLS 连接）。
     /// reqwest Client 内置连接池，逐条播报重建会随消息丢弃池，导致每跳都重新握手。
     /// 客户端默认超时 [`Self::REQUEST_TIMEOUT`]（合成跳）；就绪探测在
-    /// [`Self::synthesize_lan`] 内单独收紧到 2s。
+    /// [`Self::synthesize_lan`] 内使用独立超时。
     /// 构建失败（仅 TLS 后端初始化异常，几乎不会发生）返回 `None`，调用方降级本地 SAPI。
     fn shared_http_client() -> Option<&'static reqwest::Client> {
         static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -1817,6 +1881,11 @@ impl TTSManager {
             for engine in self.engine_chain() {
                 if engine == TTSEngineType::Sapi {
                     break;
+                }
+                // 超长文本仅跳过本条曼波合成，避免触发全局故障退避。
+                if engine == TTSEngineType::Manbo && trimmed.chars().count() > MAX_MANBO_CHARS {
+                    crate::log_warn!("[TTS] 本条超过曼波 200 字上限，改由后续引擎播报");
+                    continue;
                 }
                 if !self.is_engine_available(engine) {
                     // 自动链路里「未配置」的可选引擎静默跳过（只写日志）；
@@ -2034,7 +2103,9 @@ impl TTSManager {
         );
 
         if preferred == TTSEngineType::Manbo {
-            if cfg.lan_engine_base_url.trim().is_empty() {
+            if trimmed.chars().count() > MAX_MANBO_CHARS {
+                crate::log_warn!("[TTS] 试听超过曼波 200 字上限，改由本地语音播报");
+            } else if cfg.lan_engine_base_url.trim().is_empty() {
                 crate::log_warn!("[TTS] 试听：未配置局域网曼波引擎地址，降级本地 SAPI");
                 self.notify_engine_fallback(
                     TTSEngineType::Manbo,
@@ -2567,6 +2638,79 @@ mod tests {
         assert_eq!(events.len(), 1, "关语音时随行气泡必须回退立即投递: {:?}", *events);
         assert_eq!(events[0].payload["reply"], "打卡回复");
         println!("[PASS] test_speak_task_fires_notice_when_voice_disabled passed");
+    }
+
+    #[test]
+    fn test_audio_backpressure_and_drain() {
+        let (resume, wait) = mpsc::channel();
+        let (started, playing) = mpsc::channel();
+        let queue = AudioQueue::spawn(move |job| {
+            if let AudioJob::Bytes { bytes, .. } = job {
+                if bytes.is_empty() {
+                    started.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            }
+        });
+        queue.play_bytes(vec![], 100).unwrap();
+        playing.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(queue.can_prefetch());
+        let mut wav = vec![0; 4 * 48_000];
+        wav[8..16].copy_from_slice(b"WAVEfmt ");
+        wav[28..32].copy_from_slice(&48_000u32.to_le_bytes());
+        queue.play_tts_bytes_with_speed(wav, 100, None, 0.5).unwrap();
+        assert!(!queue.can_prefetch());
+        queue.play_bytes(vec![], 100).unwrap();
+        resume.send(()).unwrap();
+        playing.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(queue.can_prefetch());
+        for i in 1..=MAX_AUDIO_JOBS {
+            queue.play_bytes(vec![1], 100).unwrap();
+            assert_eq!(queue.can_prefetch(), i < 4);
+        }
+        assert!(queue.play_bytes(vec![1], 100).is_err());
+        assert_eq!(queue.pending.lock().unwrap().jobs, MAX_AUDIO_JOBS);
+        resume.send(()).unwrap();
+        println!("[PASS] test_audio_backpressure_and_drain");
+    }
+
+    #[test]
+    fn test_audio_byte_budget_and_rejection() {
+        let (resume, wait) = mpsc::channel::<()>();
+        let (started, playing) = mpsc::channel();
+        let queue = AudioQueue::spawn(move |_| {
+            if started.send(()).is_ok() {
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        queue.play_bytes(vec![1], 100).unwrap();
+        playing.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(queue.play_tts_bytes(vec![0; MAX_AUDIO_BYTES + 1], 100).is_err());
+        for _ in 0..2 {
+            queue.play_tts_bytes(vec![0; MAX_AUDIO_BYTES], 100).unwrap();
+        }
+        assert!(queue.play_bytes(vec![1], 100).is_err());
+        assert_eq!(queue.pending.lock().unwrap().bytes, MAX_PENDING_BYTES);
+        drop(resume);
+        println!("[PASS] test_audio_byte_budget_and_rejection");
+    }
+
+    #[test]
+    fn test_long_manbo_message_does_not_cool_down_engine() {
+        let mgr = TTSManager::new(TTSConfig {
+            engine: TTSEngineType::Manbo,
+            enable_voice: true,
+            lan_engine_base_url: "http://127.0.0.1:0".into(),
+            ..Default::default()
+        });
+        let text = "语".repeat(MAX_MANBO_CHARS + 1);
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            mgr.speak_text_inner(&text, None).await.unwrap();
+            mgr.speak_test_sample(&text, 100, 0, 0).await.unwrap();
+        });
+        assert_eq!(mgr.manbo_breaker.failures.load(Ordering::SeqCst), 0);
+        assert_eq!(mgr.current_engine_name(), "sapi");
+        println!("[PASS] test_long_manbo_message_does_not_cool_down_engine");
     }
 
     #[test]
